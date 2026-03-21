@@ -1,0 +1,13 @@
+{
+  "name": "openclaw-token-tracker-backend",
+  "version": "1.0.0",
+  "description": "AWS Lambda functions for OpenClaw token tracking",
+  "main": "src/increment.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.0.0",
+    "@aws-sdk/client-apigatewaymanagementapi": "^3.0.0"
+  }
+}

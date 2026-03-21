@@ -1,0 +1,305 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: OpenClaw Token Tracker — HTTP API + WebSocket API + DynamoDB
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 10
+    MemorySize: 128
+    Environment:
+      Variables:
+        TOKEN_TABLE: !Ref TokenCountsTable
+        CONNECTIONS_TABLE: !Ref WsConnectionsTable
+        WS_ENDPOINT: !Sub "https://${TokenWsApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+
+Parameters:
+  ApiKey:
+    Type: String
+    Default: "changeme-replace-with-secure-key"
+    Description: "API key for authenticating script and watch app requests"
+
+Resources:
+
+  # ─── DynamoDB Tables ─────────────────────────────────────────────────────────
+
+  TokenCountsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: openclaw-token-counts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+
+  WsConnectionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: openclaw-ws-connections
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: connectionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: connectionId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ─── IAM Role (shared by all Lambdas) ────────────────────────────────────────
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt TokenCountsTable.Arn
+                  - !GetAtt WsConnectionsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetRecords
+                  - dynamodb:GetShardIterator
+                  - dynamodb:DescribeStream
+                  - dynamodb:ListStreams
+                Resource: !GetAtt TokenCountsTable.StreamArn
+        - PolicyName: WsManageConnections
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: execute-api:ManageConnections
+                Resource: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TokenWsApi}/*"
+
+  # ─── HTTP API ─────────────────────────────────────────────────────────────────
+
+  TokenHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: openclaw-token-http-api
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - x-api-key
+
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref TokenHttpApi
+      StageName: prod
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 5
+        ThrottlingRateLimit: 5
+
+  # POST /increment
+  IncrementIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TokenHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${IncrementFunction.Arn}/invocations"
+      PayloadFormatVersion: "2.0"
+
+  IncrementRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TokenHttpApi
+      RouteKey: "POST /increment"
+      Target: !Sub "integrations/${IncrementIntegration}"
+
+  # GET /count
+  GetCountIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TokenHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetCountFunction.Arn}/invocations"
+      PayloadFormatVersion: "2.0"
+
+  GetCountRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TokenHttpApi
+      RouteKey: "GET /count"
+      Target: !Sub "integrations/${GetCountIntegration}"
+
+  # ─── WebSocket API ────────────────────────────────────────────────────────────
+
+  TokenWsApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: openclaw-token-ws-api
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: "$request.body.action"
+
+  WsStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref TokenWsApi
+      StageName: prod
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 5
+        ThrottlingRateLimit: 5
+
+  WsConnectIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TokenWsApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsConnectFunction.Arn}/invocations"
+
+  WsConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TokenWsApi
+      RouteKey: "$connect"
+      AuthorizationType: NONE
+      Target: !Sub "integrations/${WsConnectIntegration}"
+
+  WsDisconnectIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TokenWsApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsDisconnectFunction.Arn}/invocations"
+
+  WsDisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TokenWsApi
+      RouteKey: "$disconnect"
+      Target: !Sub "integrations/${WsDisconnectIntegration}"
+
+  # ─── Lambda Functions ─────────────────────────────────────────────────────────
+
+  IncrementFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/increment.handler
+      CodeUri: .
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables:
+          API_KEY: !Ref ApiKey
+
+  IncrementFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IncrementFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TokenHttpApi}/*/*/increment"
+
+  GetCountFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/getCount.handler
+      CodeUri: .
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables:
+          API_KEY: !Ref ApiKey
+
+  GetCountFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GetCountFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TokenHttpApi}/*/*/count"
+
+  WsConnectFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/wsConnect.handler
+      CodeUri: .
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables:
+          API_KEY: !Ref ApiKey
+
+  WsConnectFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WsConnectFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TokenWsApi}/*/$connect"
+
+  WsDisconnectFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/wsDisconnect.handler
+      CodeUri: .
+      Role: !GetAtt LambdaRole.Arn
+
+  WsDisconnectFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WsDisconnectFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TokenWsApi}/*/$disconnect"
+
+  WsNotifyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/wsNotify.handler
+      CodeUri: .
+      Role: !GetAtt LambdaRole.Arn
+      Events:
+        DynamoDBStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt TokenCountsTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 1
+
+# ─── Outputs ───────────────────────────────────────────────────────────────────
+
+Outputs:
+  HttpApiUrl:
+    Description: "HTTP API base URL"
+    Value: !Sub "https://${TokenHttpApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+
+  WsApiUrl:
+    Description: "WebSocket API URL"
+    Value: !Sub "wss://${TokenWsApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+
+  ApiKeyValue:
+    Description: "API key in use (set via ApiKey parameter)"
+    Value: !Ref ApiKey
