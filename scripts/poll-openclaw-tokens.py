@@ -20,6 +20,7 @@
 #   python3 scripts/poll-openclaw-tokens.py
 
 import glob
+import hashlib
 import json
 import os
 import subprocess
@@ -98,6 +99,12 @@ def main() -> None:
     if delta_input + delta_output == 0:
         return  # Nothing new to report
 
+    # Stable for this exact baseline->current transition, so retrying after an
+    # ambiguous network failure cannot double-count the same OpenClaw usage.
+    idempotency_key = hashlib.sha256(
+        f"{last_input}:{last_output}:{current_input}:{current_output}".encode()
+    ).hexdigest()
+
     # Delegate to report-tokens.sh which handles API auth and the HTTP POST
     script_dir = os.path.dirname(os.path.abspath(__file__))
     report_script = os.path.join(script_dir, "report-tokens.sh")
@@ -110,7 +117,15 @@ def main() -> None:
         return
 
     result = subprocess.run(
-        [report_script, "--input-tokens", str(delta_input), "--output-tokens", str(delta_output)],
+        [
+            report_script,
+            "--input-tokens",
+            str(delta_input),
+            "--output-tokens",
+            str(delta_output),
+            "--idempotency-key",
+            idempotency_key,
+        ],
         capture_output=True,
         text=True,
     )

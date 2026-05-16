@@ -1,116 +1,144 @@
-const { DynamoDBClient, UpdateItemCommand } = require("@aws-sdk/client-dynamodb");
+const {
+  DynamoDBClient,
+  GetItemCommand,
+  TransactWriteItemsCommand,
+} = require("@aws-sdk/client-dynamodb");
 
 const client = new DynamoDBClient({});
 const TABLE = process.env.TOKEN_TABLE;
+const EVENTS_TABLE = process.env.TOKEN_EVENTS_TABLE;
 const API_KEY = process.env.API_KEY;
+const DAY_TIME_ZONE = process.env.DAY_TIME_ZONE || "UTC";
 const USER_ID = "default";
+
+function currentDay() {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: DAY_TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+
+  const byType = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${byType.year}-${byType.month}-${byType.day}`;
+}
+
+function response(statusCode, body) {
+  return {
+    statusCode,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+async function getDailyCount(day, duplicate = false) {
+  const result = await client.send(new GetItemCommand({
+    TableName: TABLE,
+    Key: { userId: { S: USER_ID }, day: { S: day } },
+  }));
+
+  const attrs = result.Item || {};
+  return response(200, {
+    totalTokens: Number(attrs.totalTokens?.N || 0),
+    inputTokens: Number(attrs.inputTokens?.N || 0),
+    outputTokens: Number(attrs.outputTokens?.N || 0),
+    lastUpdated: attrs.lastUpdated ? Number(attrs.lastUpdated.N) : null,
+    day,
+    duplicate,
+  });
+}
 
 exports.handler = async (event) => {
   // Auth check
   const key = event.headers?.["x-api-key"] || event.headers?.["X-Api-Key"];
   if (key !== API_KEY) {
-    return { statusCode: 401, body: JSON.stringify({ error: "Unauthorized" }) };
+    return response(401, { error: "Unauthorized" });
   }
 
   let body;
   try {
     body = JSON.parse(event.body || "{}");
   } catch {
-    return { statusCode: 400, body: JSON.stringify({ error: "Invalid JSON" }) };
+    return response(400, { error: "Invalid JSON" });
   }
 
   const inputTokens = Number(body.inputTokens) || 0;
   const outputTokens = Number(body.outputTokens) || 0;
   const total = inputTokens + outputTokens;
+  const idempotencyKey =
+    body.idempotencyKey ||
+    event.headers?.["idempotency-key"] ||
+    event.headers?.["Idempotency-Key"];
 
   if (total <= 0) {
-    return { statusCode: 400, body: JSON.stringify({ error: "inputTokens or outputTokens must be > 0" }) };
+    return response(400, { error: "inputTokens or outputTokens must be > 0" });
+  }
+
+  if (!idempotencyKey || typeof idempotencyKey !== "string" || idempotencyKey.length > 200) {
+    return response(400, { error: "idempotencyKey is required and must be <= 200 characters" });
   }
 
   const MAX_TOKENS_PER_REQUEST = 1_000_000;
   if (inputTokens > MAX_TOKENS_PER_REQUEST || outputTokens > MAX_TOKENS_PER_REQUEST) {
-    return { statusCode: 400, body: JSON.stringify({ error: "Token count exceeds maximum per request (1,000,000)" }) };
+    return response(400, { error: "Token count exceeds maximum per request (1,000,000)" });
   }
 
-  // Get current UTC day (YYYY-MM-DD) for automatic daily reset
-  const today = new Date().toISOString().split('T')[0];
+  const day = currentDay();
+  const now = Date.now();
+  const ttl = Math.floor(now / 1000) + 60 * 60 * 24 * 35;
+  const eventId = `${USER_ID}#${day}#${idempotencyKey}`;
 
-  // Fetch current item state to check if we need to reset for a new day
-  let currentItem;
   try {
-    const { GetItemCommand } = require("@aws-sdk/client-dynamodb");
-    const result = await client.send(new GetItemCommand({
-      TableName: TABLE,
-      Key: { userId: { S: USER_ID } },
+    await client.send(new TransactWriteItemsCommand({
+      TransactItems: [
+        {
+          Put: {
+            TableName: EVENTS_TABLE,
+            Item: {
+              eventId: { S: eventId },
+              userId: { S: USER_ID },
+              day: { S: day },
+              idempotencyKey: { S: idempotencyKey },
+              inputTokens: { N: String(inputTokens) },
+              outputTokens: { N: String(outputTokens) },
+              createdAt: { N: String(now) },
+              ttl: { N: String(ttl) },
+            },
+            ConditionExpression: "attribute_not_exists(eventId)",
+          },
+        },
+        {
+          Update: {
+            TableName: TABLE,
+            Key: { userId: { S: USER_ID }, day: { S: day } },
+            UpdateExpression:
+              "SET #totalTokens = if_not_exists(#totalTokens, :zero) + :total, " +
+              "#inputTokens = if_not_exists(#inputTokens, :zero) + :input, " +
+              "#outputTokens = if_not_exists(#outputTokens, :zero) + :output, " +
+              "#lastUpdated = :ts",
+            ExpressionAttributeNames: {
+              "#totalTokens": "totalTokens",
+              "#inputTokens": "inputTokens",
+              "#outputTokens": "outputTokens",
+              "#lastUpdated": "lastUpdated",
+            },
+            ExpressionAttributeValues: {
+              ":zero": { N: "0" },
+              ":total": { N: String(total) },
+              ":input": { N: String(inputTokens) },
+              ":output": { N: String(outputTokens) },
+              ":ts": { N: String(now) },
+            },
+          },
+        },
+      ],
     }));
-    currentItem = result.Item;
   } catch (error) {
-    // Item doesn't exist yet (first request), treat as new day initialization
-    currentItem = null;
+    if (error.name === "TransactionCanceledException") {
+      return getDailyCount(day, true);
+    }
+    throw error;
   }
 
-  const needsReset = currentItem ? currentItem.day !== today : true;
-
-  if (needsReset) {
-    // New day: initialize counters to 0, then ADD incoming tokens
-    const result = await client.send(new UpdateItemCommand({
-      TableName: TABLE,
-      Key: { userId: { S: USER_ID } },
-      UpdateExpression:
-        "ADD totalTokens :total, inputTokens :input, outputTokens :output " +
-        "SET lastUpdated = :ts, day = :day",
-      ExpressionAttributeValues: {
-        ":total":  { N: String(total) },  // Starts at 0 since item is new/resetting
-        ":input":  { N: String(inputTokens) },
-        ":output": { N: String(outputTokens) },
-        ":ts":     { N: String(Date.now()) },
-        ":day":    { S: today },
-      },
-      ReturnValues: "ALL_NEW",
-    }));
-
-    const attrs = result.Attributes;
-    return {
-      statusCode: 200,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        totalTokens:  Number(attrs.totalTokens.N),
-        inputTokens:  Number(attrs.inputTokens.N),
-        outputTokens: Number(attrs.outputTokens.N),
-        lastUpdated:  Number(attrs.lastUpdated.N),
-        day:          String(attrs.day.S),
-      }),
-    };
-  }
-
-  // Same day: just ADD tokens (no reset)
-  const result = await client.send(new UpdateItemCommand({
-    TableName: TABLE,
-    Key: { userId: { S: USER_ID } },
-    UpdateExpression:
-      "ADD totalTokens :total, inputTokens :input, outputTokens :output " +
-      "SET lastUpdated = :ts",
-    ExpressionAttributeValues: {
-      ":total":  { N: String(total) },
-      ":input":  { N: String(inputTokens) },
-      ":output": { N: String(outputTokens) },
-      ":ts":     { N: String(Date.now()) },
-    },
-    ReturnValues: "ALL_NEW",
-  }));
-
-  const attrs = result.Attributes;
-  const response = {
-    totalTokens:  Number(attrs.totalTokens.N),
-    inputTokens:  Number(attrs.inputTokens.N),
-    outputTokens: Number(attrs.outputTokens.N),
-    lastUpdated:  Number(attrs.lastUpdated.N),
-    day:          String(attrs.day.S),
-  };
-
-  return {
-    statusCode: 200,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(response),
-  };
+  return getDailyCount(day);
 };

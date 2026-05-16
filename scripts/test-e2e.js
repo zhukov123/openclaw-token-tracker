@@ -6,15 +6,26 @@
  *   - OpenClaw (HTTP POST /increment)
  *
  * Usage:
+ *   OPENCLAW_TRACKER_HTTP_URL=https://... \
+ *   OPENCLAW_TRACKER_WS_URL=wss://... \
+ *   OPENCLAW_TRACKER_API_KEY=... \
  *   node scripts/test-e2e.js
  */
 
 const https = require("https");
 const { WebSocket } = require("ws");
 
-const HTTP_URL = "https://b1q4xl8cgi.execute-api.us-east-1.amazonaws.com/prod";
-const WS_URL   = "wss://z898n61rh3.execute-api.us-east-1.amazonaws.com/prod";
-const API_KEY  = "openclaw-tracker-key-2026";
+function requireEnv(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`${name} is required`);
+  }
+  return value;
+}
+
+const HTTP_URL = requireEnv("OPENCLAW_TRACKER_HTTP_URL").replace(/\/$/, "");
+const WS_URL = requireEnv("OPENCLAW_TRACKER_WS_URL").replace(/\/$/, "");
+const API_KEY = requireEnv("OPENCLAW_TRACKER_API_KEY");
 
 // ─── HTTP helpers ─────────────────────────────────────────────────────────────
 
@@ -88,7 +99,11 @@ async function run() {
 
   for (const req of requests) {
     console.log(`3. POST /increment — mock OpenClaw "${req.label}" (in=${req.inputTokens} out=${req.outputTokens})`);
-    const res = await httpRequest("POST", "/increment", { inputTokens: req.inputTokens, outputTokens: req.outputTokens });
+    const res = await httpRequest("POST", "/increment", {
+      inputTokens: req.inputTokens,
+      outputTokens: req.outputTokens,
+      idempotencyKey: `e2e-${Date.now()}-${req.label.replace(/\s+/g, "-")}`,
+    });
     console.log(`   → HTTP ${res.status}: totalTokens=${res.body.totalTokens}`);
     await sleep(1000); // brief pause so push arrives before next request
     console.log();

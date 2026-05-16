@@ -1,6 +1,20 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
+}
+
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use(::load)
+    }
+}
+
+fun trackerConfig(name: String): String {
+    val value = localProperties.getProperty(name) ?: System.getenv(name) ?: ""
+    return value.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
 android {
@@ -14,10 +28,9 @@ android {
         versionCode = 1
         versionName = "1.0"
 
-        // Replace these at build time or via a local.properties injection
-        buildConfigField("String", "API_BASE_URL", "\"https://b1q4xl8cgi.execute-api.us-east-1.amazonaws.com/prod\"")
-        buildConfigField("String", "WS_BASE_URL",  "\"wss://z898n61rh3.execute-api.us-east-1.amazonaws.com/prod\"")
-        buildConfigField("String", "API_KEY",       "\"openclaw-tracker-key-2026\"")
+        buildConfigField("String", "API_BASE_URL", "\"${trackerConfig("OPENCLAW_TRACKER_API_BASE_URL")}\"")
+        buildConfigField("String", "WS_BASE_URL",  "\"${trackerConfig("OPENCLAW_TRACKER_WS_BASE_URL")}\"")
+        buildConfigField("String", "API_KEY",       "\"${trackerConfig("OPENCLAW_TRACKER_API_KEY")}\"")
     }
 
     buildTypes {
