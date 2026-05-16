@@ -4,6 +4,7 @@
 # Usage (argument style):
 #   report-tokens.sh --input-tokens 100 --output-tokens 50
 #   report-tokens.sh -i 100 -o 50
+#   report-tokens.sh --input-tokens 100 --output-tokens 50 --idempotency-key session-123-turn-4
 #
 # Usage (stdin JSON style — pipe from OpenClaw hook):
 #   echo '{"inputTokens":100,"outputTokens":50}' | report-tokens.sh
@@ -43,6 +44,7 @@ fi
 INPUT_TOKENS=0
 OUTPUT_TOKENS=0
 MODEL=""
+IDEMPOTENCY_KEY=""
 
 # Check if stdin has data (piped JSON mode)
 if [[ ! -t 0 ]]; then
@@ -52,6 +54,7 @@ if [[ ! -t 0 ]]; then
     INPUT_TOKENS=$(echo "$STDIN_DATA" | grep -oP '"inputTokens"\s*:\s*\K[0-9]+' || echo 0)
     OUTPUT_TOKENS=$(echo "$STDIN_DATA" | grep -oP '"outputTokens"\s*:\s*\K[0-9]+' || echo 0)
     MODEL=$(echo "$STDIN_DATA" | grep -oP '"model"\s*:\s*"\K[^"]+' || echo "")
+    IDEMPOTENCY_KEY=$(echo "$STDIN_DATA" | grep -oP '"idempotencyKey"\s*:\s*"\K[^"]+' || echo "")
   fi
 fi
 
@@ -64,12 +67,16 @@ while [[ $# -gt 0 ]]; do
       OUTPUT_TOKENS="${2:-0}"; shift 2 ;;
     --model|-m)
       MODEL="${2:-}"; shift 2 ;;
+    --idempotency-key)
+      IDEMPOTENCY_KEY="${2:-}"; shift 2 ;;
     --input-tokens=*)
       INPUT_TOKENS="${1#*=}"; shift ;;
     --output-tokens=*)
       OUTPUT_TOKENS="${1#*=}"; shift ;;
     --model=*)
       MODEL="${1#*=}"; shift ;;
+    --idempotency-key=*)
+      IDEMPOTENCY_KEY="${1#*=}"; shift ;;
     *)
       shift ;;
   esac
@@ -82,8 +89,16 @@ if [[ "$TOTAL" -le 0 ]]; then
   exit 0
 fi
 
+if [[ -z "$IDEMPOTENCY_KEY" ]]; then
+  if command -v uuidgen >/dev/null 2>&1; then
+    IDEMPOTENCY_KEY="$(uuidgen)"
+  else
+    IDEMPOTENCY_KEY="$(date +%s)-$$-${RANDOM:-0}"
+  fi
+fi
+
 # ─── Build payload ────────────────────────────────────────────────────────────
-PAYLOAD="{\"inputTokens\":${INPUT_TOKENS},\"outputTokens\":${OUTPUT_TOKENS}"
+PAYLOAD="{\"inputTokens\":${INPUT_TOKENS},\"outputTokens\":${OUTPUT_TOKENS},\"idempotencyKey\":\"${IDEMPOTENCY_KEY}\""
 if [[ -n "$MODEL" ]]; then
   PAYLOAD="${PAYLOAD},\"model\":\"${MODEL}\""
 fi
@@ -95,16 +110,20 @@ HTTP_STATUS=$(curl \
   --output /dev/null \
   --write-out "%{http_code}" \
   --max-time 5 \
+  --retry 3 \
+  --retry-all-errors \
   --request POST \
   --header "Content-Type: application/json" \
   --header "x-api-key: ${API_KEY}" \
+  --header "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   --data "${PAYLOAD}" \
-  "${API_URL}/increment")
+  "${API_URL}/increment" || true)
 
 if [[ "$HTTP_STATUS" == "200" ]]; then
-  echo "[openclaw-tracker] Reported: input=${INPUT_TOKENS} output=${OUTPUT_TOKENS} total=${TOTAL}"
+  echo "[openclaw-tracker] Reported: input=${INPUT_TOKENS} output=${OUTPUT_TOKENS} total=${TOTAL} idempotencyKey=${IDEMPOTENCY_KEY}"
 else
   echo "[openclaw-tracker] WARNING: API returned HTTP ${HTTP_STATUS} (tokens NOT recorded)" >&2
+  exit 1
 fi
 
 exit 0

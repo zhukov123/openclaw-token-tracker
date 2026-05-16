@@ -49,7 +49,7 @@ if [[ "$CONFIRM" =~ ^[Yy] ]]; then
     --request POST \
     --header "Content-Type: application/json" \
     --header "x-api-key: ${API_KEY}" \
-    --data '{"inputTokens":1,"outputTokens":1}' \
+    --data "{\"inputTokens\":1,\"outputTokens\":1,\"idempotencyKey\":\"setup-test-$(date +%s)\"}" \
     "${API_URL}/increment")
   echo "Response: ${RESPONSE}"
 

@@ -10,14 +10,21 @@ Globals:
     Environment:
       Variables:
         TOKEN_TABLE: !Ref TokenCountsTable
+        TOKEN_EVENTS_TABLE: !Ref TokenEventsTable
         CONNECTIONS_TABLE: !Ref WsConnectionsTable
         WS_ENDPOINT: !Sub "https://${TokenWsApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+        DAY_TIME_ZONE: !Ref DayTimeZone
 
 Parameters:
   ApiKey:
     Type: String
     Default: "changeme-replace-with-secure-key"
+    NoEcho: true
     Description: "API key for authenticating script and watch app requests"
+  DayTimeZone:
+    Type: String
+    Default: "America/New_York"
+    Description: "IANA timezone used to decide when the token count rolls to a new day"
 
 Resources:
 
@@ -26,16 +33,35 @@ Resources:
   TokenCountsTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: openclaw-token-counts
+      TableName: openclaw-token-daily-counts
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
         - AttributeName: userId
           AttributeType: S
+        - AttributeName: day
+          AttributeType: S
       KeySchema:
         - AttributeName: userId
           KeyType: HASH
+        - AttributeName: day
+          KeyType: RANGE
       StreamSpecification:
         StreamViewType: NEW_AND_OLD_IMAGES
+
+  TokenEventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: openclaw-token-events
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: eventId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: eventId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
 
   WsConnectionsTable:
     Type: AWS::DynamoDB::Table
@@ -78,8 +104,10 @@ Resources:
                   - dynamodb:UpdateItem
                   - dynamodb:DeleteItem
                   - dynamodb:Scan
+                  - dynamodb:TransactWriteItems
                 Resource:
                   - !GetAtt TokenCountsTable.Arn
+                  - !GetAtt TokenEventsTable.Arn
                   - !GetAtt WsConnectionsTable.Arn
               - Effect: Allow
                 Action:
@@ -155,6 +183,22 @@ Resources:
       ApiId: !Ref TokenHttpApi
       RouteKey: "GET /count"
       Target: !Sub "integrations/${GetCountIntegration}"
+
+  # POST /reset
+  ResetIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TokenHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ResetFunction.Arn}/invocations"
+      PayloadFormatVersion: "2.0"
+
+  ResetRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TokenHttpApi
+      RouteKey: "POST /reset"
+      Target: !Sub "integrations/${ResetIntegration}"
 
   # ─── WebSocket API ────────────────────────────────────────────────────────────
 
@@ -242,6 +286,24 @@ Resources:
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TokenHttpApi}/*/*/count"
 
+  ResetFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: src/reset.handler
+      CodeUri: .
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables:
+          API_KEY: !Ref ApiKey
+
+  ResetFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ResetFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TokenHttpApi}/*/*/reset"
+
   WsConnectFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -299,7 +361,3 @@ Outputs:
   WsApiUrl:
     Description: "WebSocket API URL"
     Value: !Sub "wss://${TokenWsApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
-
-  ApiKeyValue:
-    Description: "API key in use (set via ApiKey parameter)"
-    Value: !Ref ApiKey

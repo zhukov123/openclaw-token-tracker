@@ -18,6 +18,7 @@ exports.handler = async (event) => {
       inputTokens:  Number(newImage.inputTokens?.N  || 0),
       outputTokens: Number(newImage.outputTokens?.N || 0),
       lastUpdated:  Number(newImage.lastUpdated?.N  || 0),
+      day:          String(newImage.day?.S || ""),
     });
 
     // Fetch all active WebSocket connections

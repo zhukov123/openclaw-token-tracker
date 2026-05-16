@@ -57,6 +57,7 @@ sam deploy --guided
 #   Stack Name: openclaw-token-tracker
 #   Region: us-east-1  (or your preferred region)
 #   ApiKey parameter: choose-a-secure-random-key
+#   DayTimeZone parameter: America/New_York (or your local IANA timezone)
 #   Confirm changeset: Y
 #   Allow SAM to create IAM roles: Y
 
@@ -80,10 +81,13 @@ API_KEY=your-secret-key
 curl -s -X POST "$HTTP_URL/increment" \
   -H "Content-Type: application/json" \
   -H "x-api-key: $API_KEY" \
-  -d '{"inputTokens": 100, "outputTokens": 50}'
+  -d '{"inputTokens": 100, "outputTokens": 50, "idempotencyKey": "manual-test-1"}'
 
-# GET current count (debug route — no side effects)
+# GET today's count (debug route — no side effects)
 curl -s "$HTTP_URL/count" -H "x-api-key: $API_KEY"
+
+# GET a specific configured-local day
+curl -s "$HTTP_URL/count?day=2026-05-02" -H "x-api-key: $API_KEY"
 ```
 
 ### Test real-time WebSocket push
@@ -100,7 +104,7 @@ wscat -c "$WS_URL?token=$API_KEY"
 curl -s -X POST "$HTTP_URL/increment" \
   -H "Content-Type: application/json" \
   -H "x-api-key: $API_KEY" \
-  -d '{"inputTokens": 10, "outputTokens": 5}'
+  -d '{"inputTokens": 10, "outputTokens": 5, "idempotencyKey": "ws-test-1"}'
 ```
 
 ### Tail Lambda logs
@@ -127,6 +131,10 @@ This writes `~/.openclaw-tracker/config` with your `API_URL` and `API_KEY`.
 curl -s "$HTTP_URL/count" -H "x-api-key: $API_KEY"
 ```
 
+`POST /increment` requires an `idempotencyKey`. Reusing the same key returns the
+current daily count without incrementing again, so OpenClaw hooks and pollers can
+retry safely after timeouts or transient API failures.
+
 ### Hook into OpenClaw
 Add to your OpenClaw configuration (exact setting name depends on your OpenClaw version):
 ```
@@ -143,12 +151,15 @@ hook: /full/path/to/scripts/report-tokens.sh --input-tokens {input_tokens} --out
 
 ### Set your API endpoints
 
-Edit [wearos-app/app/build.gradle.kts](wearos-app/app/build.gradle.kts) and replace the placeholder values:
-```kotlin
-buildConfigField("String", "API_BASE_URL", "\"https://<YOUR-ID>.execute-api.<REGION>.amazonaws.com/prod\"")
-buildConfigField("String", "WS_BASE_URL",  "\"wss://<YOUR-ID>.execute-api.<REGION>.amazonaws.com/prod\"")
-buildConfigField("String", "API_KEY",       "\"your-secret-key\"")
+Create `wearos-app/local.properties` with your deployed tracker values:
+```properties
+OPENCLAW_TRACKER_API_BASE_URL=https://<YOUR-ID>.execute-api.<REGION>.amazonaws.com/prod
+OPENCLAW_TRACKER_WS_BASE_URL=wss://<YOUR-ID>.execute-api.<REGION>.amazonaws.com/prod
+OPENCLAW_TRACKER_API_KEY=<YOUR-API-KEY>
 ```
+
+`local.properties` is ignored by Git. The same names can also be provided as
+environment variables when building.
 
 ### Install via ADB (Pixel Watch on same Wi-Fi)
 
@@ -192,7 +203,9 @@ The watch app supports two modes (configurable in `TokenRepository.kt` or via Da
 ```
 OpenClaw finishes a request
     └── calls report-tokens.sh
-            └── POST /increment  →  Lambda  →  DynamoDB (atomic ADD)
+            └── POST /increment  →  Lambda  →  DynamoDB transaction
+                                      ├── token event (idempotency key, TTL)
+                                      └── daily count item (userId + configured-local day)
                                                    └── DynamoDB Stream
                                                            └── wsNotify Lambda
                                                                    └── POST to each WebSocket connectionId
